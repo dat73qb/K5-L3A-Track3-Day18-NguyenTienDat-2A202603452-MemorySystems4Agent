@@ -59,13 +59,20 @@ Kết quả chạy từ `lab/src/benchmark.py` (lưu tại `lab/results/benchmar
   - Ở **Standard** (10 lượt/hội thoại, chưa chạm ngưỡng compact 600 tokens), `AdvancedAgent` tốn prompt tokens cao hơn `BaselineAgent` (`25169` vs `12709`) vì mỗi lượt phải nạp thêm nội dung `User.md` (`587` bytes) vào context.
   - Ở **Long-Context Stress** (16 lượt dài), `CompactMemoryManager` kích hoạt **11 lần** nén lịch sử cũ thành `summary`, giúp `Prompt tokens processed` của `AdvancedAgent` giảm xuống còn `8965` (thấp hơn ~58.7% so với `21685` của `BaselineAgent`) trong khi vẫn giữ recall `1.0000`.
 - **Giới hạn của mô phỏng offline:** `extract_profile_updates` dùng rule/regex tiếng Việt nên có thể bỏ sót các cách diễn đạt tự do chưa lường trước; `summarize_messages` cắt ngắn văn bản theo ký tự nên có thể mất chi tiết phụ sau nhiều lần nén; `recall_points` so khớp chuỗi nên không phát hiện được mâu thuẫn ngữ nghĩa nếu agent trả lời thừa thông tin cũ (đã được bổ sung kiểm tra phủ định trong test).
-- **Test cá nhân (`lab/tests/student/test_agents.py`):** Hoàn thiện 4 test cốt lõi (`test_user_markdown_read_write_edit`, `test_compact_trigger`, `test_cross_session_recall`, `test_compact_reduces_prompt_load_on_long_thread`) và thêm 1 test ngoài dataset (`test_correction_and_noise_outside_dataset`). Toàn bộ `52 passed` (`27` autograder + `5` student + `20` infrastructure/frozen).
+- **Test cá nhân (`lab/tests/student/test_agents.py`):** Hoàn thiện 4 test cốt lõi (`test_user_markdown_read_write_edit`, `test_compact_trigger`, `test_cross_session_recall`, `test_compact_reduces_prompt_load_on_long_thread`), 1 test ngoài dataset (`test_correction_and_noise_outside_dataset`), và 2 test đối chứng bonus (`test_bonus_confidence_threshold_filters_low_confidence`, `test_bonus_memory_decay_prunes_unreinforced_facts`). Toàn bộ `54 passed` (`27` autograder + `7` student + `20` infrastructure/frozen).
 - **Lỗi đã phát hiện và sửa:** Trong lần chạy thử đầu tiên ở `conv-03`, câu `"giờ mình đang ở Huế chứ không còn ở Đà Nẵng mỗi ngày nữa"` bị bỏ qua địa danh mới vì vế `"không còn ở Đà Nẵng"` nằm chung câu trước khi tách mệnh đề theo từ `"chứ"`. Sau khi bổ sung tách mệnh đề theo `"chứ"` và sửa regex `name`/`profession` tránh bắt nhầm cụm `"nghề nghiệp"`, `Cross-session recall` trên Standard tăng từ `0.6786` lên `0.8571` và toàn bộ test đều pass.
 
 ## Bonus và tự đánh giá
 
-- **Bonus:** Không thực hiện phần bonus (B1–B3).
-- **Tự đánh giá phần bắt buộc (C1–C10):** Đã hoàn thiện đầy đủ 5 checkpoint với bằng chứng thực thi (`check_frozen.py` OK 39/39, `pytest` 52/52 passed, `benchmark.py` lặp lại xác định, log đầy đủ trong `lab/results/`).
+- **B1 — Confidence threshold (+3):**
+  - Triển khai `extract_profile_updates_with_confidence` trong `lab/src/memory_store.py` và truyền `min_confidence=self.config.confidence_threshold` (mặc định `0.7`) trong `AdvancedAgent._reply_offline`.
+  - Câu khẳng định rõ ràng đạt độ tin cậy `0.90` (được ghi vào `User.md`), trong khi câu có từ khóa phỏng đoán (`có lẽ`, `hình như`, `chưa chắc`, `tạm thời`...) chỉ đạt `0.45`.
+  - **Đối chứng (`test_bonus_confidence_threshold_filters_low_confidence`):** Với cùng câu `"Có lẽ mình sẽ chuyển sang sống ở Hà Nội, nhưng chưa chắc."`, cấu hình `confidence_threshold=0.7` giữ nguyên nơi ở chắc chắn (`Huế`), còn hạ xuống `0.4` sẽ ghi nhận `Hà Nội`. Rủi ro: người dùng nói khiêm tốn/lưỡng lự cho một thay đổi thật có thể bị bỏ sót nếu không xác nhận lại.
+- **B2 — Memory decay có kiểm soát (+3):**
+  - Triển khai `record_turn` và `apply_decay` trên `UserProfileStore` (lưu metadata lượt và số lần củng cố trong comment `<!-- decay: ... -->` cuối `User.md`), kích hoạt khi truyền `decay_max_idle_turns` vào `AdvancedAgent`.
+  - **Đối chứng (`test_bonus_memory_decay_prunes_unreinforced_facts`):** Sau 5 lượt hội thoại không nhắc lại, fact ít được củng cố (`favorite_drink = trà xanh`, 1 lần) bị xóa khỏi `User.md` làm giảm kích thước file, trong khi trường danh tính được bảo vệ (`name = Minh Khoa`) vẫn còn; ở agent không bật decay (`decay_max_idle_turns=None`), cả hai vẫn được recall. Rủi ro: có thể quên fact đúng nhưng hiếm khi được nhắc lại (như ngày sinh, dị ứng) nếu không đưa vào danh sách `protect_keys`.
+- **B3 — Live mode (+4):** Không thực hiện chạy thật do môi trường cá nhân chưa cấu hình API key / `.env` và không cài dependency live; tránh giả lập log live.
+- **Tự đánh giá:** Phần bắt buộc C1–C10 đạt `100/100`; Bonus thực hiện B1 + B2 (`+6/10`).
 
 ## AI, tài liệu tham khảo và khó khăn
 

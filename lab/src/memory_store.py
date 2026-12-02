@@ -153,12 +153,52 @@ class UserProfileStore:
                 fields[match.group(1)] = match.group(2)
         return fields
 
+    def _read_decay_meta(self, user_id: str) -> tuple[int, dict[str, tuple[int, int]]]:
+        """Parse optional `<!-- decay: turn=N; key=last:hits,... -->` metadata."""
+
+        text = self.read_text(user_id)
+        match = re.search(r"<!--\s*decay:\s*turn=(\d+)(?:;\s*([^>]*))?\s*-->", text)
+        if not match:
+            return 0, {}
+        turn = int(match.group(1))
+        meta: dict[str, tuple[int, int]] = {}
+        raw_items = (match.group(2) or "").strip()
+        if raw_items:
+            for item in raw_items.split(","):
+                item = item.strip()
+                if "=" in item and ":" in item:
+                    k, rest = item.split("=", 1)
+                    last_s, hits_s = rest.split(":", 1)
+                    meta[k.strip()] = (int(last_s), int(hits_s))
+        return turn, meta
+
+    def _render_profile(
+        self,
+        user_id: str,
+        fields: dict[str, str],
+        turn_counter: int | None = None,
+        meta: dict[str, tuple[int, int]] | None = None,
+    ) -> str:
+        lines = [f"# User Profile: {user_id}", ""]
+        for key in PROFILE_FIELDS:
+            if key in fields:
+                lines.append(f"- **{key}**: {fields[key]}")
+        for key, value in fields.items():
+            if key not in PROFILE_FIELDS:
+                lines.append(f"- **{key}**: {value}")
+        if turn_counter is not None and meta is not None:
+            meta_str = ",".join(f"{k}={v[0]}:{v[1]}" for k, v in sorted(meta.items()) if k in fields)
+            lines.append("")
+            lines.append(f"<!-- decay: turn={turn_counter}; {meta_str} -->")
+        return "\n".join(lines) + "\n"
+
     def upsert_fields(self, user_id: str, updates: dict[str, str]) -> Path | None:
         """Merge updated profile fields into `User.md` and persist."""
 
         if not updates:
             return None
         fields = self.read_fields(user_id)
+        turn_counter, meta = self._read_decay_meta(user_id)
         changed = False
         for key, value in updates.items():
             clean_val = normalize_text(value)
@@ -185,14 +225,56 @@ class UserProfileStore:
         if not changed and self.path_for(user_id).exists():
             return self.path_for(user_id)
 
-        lines = [f"# User Profile: {user_id}", ""]
-        for key in PROFILE_FIELDS:
-            if key in fields:
-                lines.append(f"- **{key}**: {fields[key]}")
-        for key, value in fields.items():
-            if key not in PROFILE_FIELDS:
-                lines.append(f"- **{key}**: {value}")
-        return self.write_text(user_id, "\n".join(lines) + "\n")
+        content = self._render_profile(
+            user_id,
+            fields,
+            turn_counter=turn_counter if meta or turn_counter > 0 else None,
+            meta=meta if meta or turn_counter > 0 else None,
+        )
+        return self.write_text(user_id, content)
+
+    def record_turn(self, user_id: str, touched_keys: list[str] | tuple[str, ...] = ()) -> int:
+        """Advance per-user turn counter and reinforce touched profile keys (Bonus B2)."""
+
+        fields = self.read_fields(user_id)
+        turn_counter, meta = self._read_decay_meta(user_id)
+        turn_counter += 1
+        touched_set = set(touched_keys)
+        for key in fields:
+            if key in touched_set:
+                _, hits = meta.get(key, (turn_counter, 0))
+                meta[key] = (turn_counter, hits + 1)
+            elif key not in meta:
+                meta[key] = (turn_counter, 1)
+        if fields:
+            self.write_text(user_id, self._render_profile(user_id, fields, turn_counter, meta))
+        return turn_counter
+
+    def apply_decay(
+        self,
+        user_id: str,
+        max_idle_turns: int,
+        min_reinforcements: int = 2,
+        protect_keys: tuple[str, ...] = ("name",),
+    ) -> list[str]:
+        """Prune stale, weakly reinforced profile fields beyond `max_idle_turns` (Bonus B2)."""
+
+        fields = self.read_fields(user_id)
+        if not fields:
+            return []
+        turn_counter, meta = self._read_decay_meta(user_id)
+        decayed: list[str] = []
+        for key in list(fields.keys()):
+            if key in protect_keys:
+                continue
+            last_turn, hits = meta.get(key, (turn_counter, 1))
+            if hits < min_reinforcements and (turn_counter - last_turn) > max_idle_turns:
+                decayed.append(key)
+                fields.pop(key, None)
+                meta.pop(key, None)
+        if decayed:
+            self.write_text(user_id, self._render_profile(user_id, fields, turn_counter, meta))
+        return decayed
 
 
 def _is_question(sentence: str) -> bool:
@@ -217,10 +299,29 @@ def _clean_entity(text: str) -> str:
     return cleaned.strip(" .,:;\"'")
 
 
-def extract_profile_updates(message: str) -> dict[str, str]:
-    """Extract stable profile facts from a user message, handling corrections and noise."""
+_LOW_CONFIDENCE_CUES = (
+    "có lẽ",
+    "hình như",
+    "chắc là",
+    "chưa chắc",
+    "không chắc",
+    "có thể sẽ",
+    "đang nghĩ tới",
+    "hay là",
+    "tạm thời",
+)
 
-    updates: dict[str, str] = {}
+
+def _sentence_confidence(sentence_cf: str) -> float:
+    if any(cue in sentence_cf for cue in _LOW_CONFIDENCE_CUES):
+        return 0.45
+    return 0.90
+
+
+def extract_profile_updates_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Extract stable profile facts along with heuristic confidence in [0, 1] (Bonus B1)."""
+
+    scored: dict[str, tuple[str, float]] = {}
     for sentence in split_sentences(message):
         if not sentence or _is_question(sentence):
             continue
@@ -231,6 +332,9 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         # Skip pure meta-instructions about old examples / corrections without new facts
         if "đừng lấy nó làm nơi ở" in s_cf or "đừng nói " in s_cf and "thông tin cũ" in s_cf:
             continue
+
+        conf = _sentence_confidence(s_cf)
+        local_updates: dict[str, str] = {}
 
         # Split into clauses for fine-grained negation/joke filtering
         clauses = [
@@ -262,7 +366,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                 and len(candidate) <= 50
                 and not any(w in candidate.casefold() for w in ("gì", "của mình", "mối quan tâm"))
             ):
-                updates["name"] = candidate
+                local_updates["name"] = candidate
 
         # 2. Location (handle "từ X sang Y", corrections, and noise)
         transition_loc = re.search(
@@ -273,7 +377,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         if transition_loc:
             locs = find_known_locations(transition_loc.group(2))
             if locs:
-                updates["location"] = locs[-1][0]
+                local_updates["location"] = locs[-1][0]
 
         for clause in clauses:
             c_cf = clause.casefold()
@@ -282,7 +386,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             if any(cue in c_cf for cue in ("ở ", "sống ở", "làm việc ở", "nơi ở", "chuyển sang", "đang ở")):
                 locs = find_known_locations(clause)
                 if locs:
-                    updates["location"] = locs[-1][0]
+                    local_updates["location"] = locs[-1][0]
 
         # 3. Profession
         for clause in clauses:
@@ -302,7 +406,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                         bad in cand.casefold()
                         for bad in ("từ xa", "việc", "ở nhà", "câu đùa", "sống ở", "nghiệp", "gì")
                     ):
-                        updates["profession"] = cand
+                        local_updates["profession"] = cand
 
         # 4. Response style
         if any(
@@ -331,7 +435,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             if "trade-off" in s_cf:
                 style_bits.append("nhấn vào trade-off")
             if style_bits:
-                updates["response_style"] = "; ".join(style_bits)
+                local_updates["response_style"] = "; ".join(style_bits)
 
         # 5. Favorite drink
         drink_match = re.search(
@@ -342,7 +446,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         if drink_match:
             cand = _clean_entity(drink_match.group(1))
             if cand:
-                updates["favorite_drink"] = re.sub(r"\s+như\s+cũ$", "", cand, flags=re.IGNORECASE).strip()
+                local_updates["favorite_drink"] = re.sub(r"\s+như\s+cũ$", "", cand, flags=re.IGNORECASE).strip()
 
         # 6. Favorite food
         food_match = re.search(
@@ -353,11 +457,11 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         if food_match:
             cand = _clean_entity(food_match.group(1))
             if cand:
-                updates["favorite_food"] = cand
+                local_updates["favorite_food"] = cand
         elif "món ruột" in s_cf:
             eat_match = re.search(r"ăn\s+([^,.;!?]+?)\s+và\s+thấy\s+đúng\s+là\s+món\s+ruột", s_norm, flags=re.IGNORECASE)
             if eat_match:
-                updates["favorite_food"] = _clean_entity(eat_match.group(1))
+                local_updates["favorite_food"] = _clean_entity(eat_match.group(1))
 
         # 7. Pet
         pet_match = re.search(
@@ -368,7 +472,7 @@ def extract_profile_updates(message: str) -> dict[str, str]:
         if pet_match:
             cand = _clean_entity(pet_match.group(1))
             if cand and "gì" not in cand.casefold():
-                updates["pet"] = cand
+                local_updates["pet"] = cand
 
         # 8. Technical interests
         if "tạm thời cho cuộc benchmark" not in s_cf:
@@ -384,9 +488,21 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                     w in raw_int.casefold()
                     for w in ("trả lời", "cách giải thích", "cách trình bày", "câu trả lời", "tin này")
                 ):
-                    updates["interests"] = raw_int
+                    local_updates["interests"] = raw_int
 
-    return updates
+        for key, value in local_updates.items():
+            prev = scored.get(key)
+            if prev is None or conf >= prev[1]:
+                scored[key] = (value, conf)
+
+    return scored
+
+
+def extract_profile_updates(message: str, min_confidence: float = 0.0) -> dict[str, str]:
+    """Extract stable profile facts from a user message, filtering by `min_confidence`."""
+
+    scored = extract_profile_updates_with_confidence(message)
+    return {k: v for k, (v, conf) in scored.items() if conf >= min_confidence}
 
 
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:

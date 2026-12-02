@@ -106,3 +106,49 @@ def test_correction_and_noise_outside_dataset(tmp_path: Path) -> None:
     ans = _norm(adv.reply("user_y", "t2", "Hiện tại mình đang ở đâu và làm nghề gì?")["response"])
     assert "nha trang" in ans and "data analyst" in ans
     assert "hải phòng" not in ans and "tokyo" not in ans and "ca sĩ" not in ans
+
+
+def test_bonus_confidence_threshold_filters_low_confidence(tmp_path: Path) -> None:
+    """Bonus B1: compare high vs low confidence threshold on hedged statements."""
+
+    strict_cfg = replace(make_config(tmp_path / "strict"), confidence_threshold=0.7)
+    loose_cfg = replace(make_config(tmp_path / "loose"), confidence_threshold=0.4)
+
+    strict_agent = AdvancedAgent(strict_cfg, force_offline=True)
+    loose_agent = AdvancedAgent(loose_cfg, force_offline=True)
+
+    for agent in (strict_agent, loose_agent):
+        agent.reply("u1", "t1", "Mình đang sống ở Huế.")
+        agent.reply("u1", "t1", "Có lẽ mình sẽ chuyển sang sống ở Hà Nội, nhưng chưa chắc.")
+
+    strict_ans = _norm(strict_agent.reply("u1", "t2", "Hiện tại mình đang ở đâu?")["response"])
+    loose_ans = _norm(loose_agent.reply("u1", "t2", "Hiện tại mình đang ở đâu?")["response"])
+
+    assert "huế" in strict_ans and "hà nội" not in strict_ans
+    assert "hà nội" in loose_ans
+
+
+def test_bonus_memory_decay_prunes_unreinforced_facts(tmp_path: Path) -> None:
+    """Bonus B2: controlled decay prunes stale unreinforced facts while keeping core identity."""
+
+    no_decay_cfg = make_config(tmp_path / "no_decay")
+    decay_cfg = make_config(tmp_path / "decay")
+
+    steady = AdvancedAgent(no_decay_cfg, force_offline=True, decay_max_idle_turns=None)
+    decaying = AdvancedAgent(decay_cfg, force_offline=True, decay_max_idle_turns=3, decay_min_reinforcements=2)
+
+    steady.reply("u2", "t1", "Mình tên là Minh Khoa. Đồ uống yêu thích là trà xanh.")
+    decaying.reply("u2", "t1", "Mình tên là Minh Khoa. Đồ uống yêu thích là trà xanh.")
+    size_before_decay = decaying.memory_file_size("u2")
+
+    for agent in (steady, decaying):
+        for i in range(5):
+            agent.reply("u2", "t1", f"Lượt trao đổi kỹ thuật số {i} về hệ thống.")
+
+    steady_ans = _norm(steady.reply("u2", "t2", "Mình tên gì và đồ uống yêu thích là gì?")["response"])
+    decaying_ans = _norm(decaying.reply("u2", "t3", "Mình tên gì và đồ uống yêu thích là gì?")["response"])
+
+    assert "minh khoa" in steady_ans and "trà xanh" in steady_ans
+    assert "minh khoa" in decaying_ans and "trà xanh" not in decaying_ans
+    assert decaying.memory_file_size("u2") < size_before_decay
+

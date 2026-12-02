@@ -18,9 +18,17 @@ class AgentContext:
 class AdvancedAgent:
     """Agent B: within-session + persistent `User.md` + compact memory."""
 
-    def __init__(self, config: LabConfig | None = None, force_offline: bool = False) -> None:
+    def __init__(
+        self,
+        config: LabConfig | None = None,
+        force_offline: bool = False,
+        decay_max_idle_turns: int | None = None,
+        decay_min_reinforcements: int = 2,
+    ) -> None:
         self.config = config or load_config()
         self.force_offline = force_offline
+        self.decay_max_idle_turns = decay_max_idle_turns
+        self.decay_min_reinforcements = decay_min_reinforcements
         self.profile_store = UserProfileStore(self.config.state_dir / "profiles")
         self.compact_memory = CompactMemoryManager(
             threshold_tokens=self.config.compact_threshold_tokens,
@@ -55,9 +63,20 @@ class AdvancedAgent:
         return self.compact_memory.compaction_count(thread_id)
 
     def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        updates = extract_profile_updates(message)
+        updates = extract_profile_updates(
+            message,
+            min_confidence=self.config.confidence_threshold,
+        )
         if updates:
             self.profile_store.upsert_fields(user_id, updates)
+
+        if self.decay_max_idle_turns is not None:
+            self.profile_store.record_turn(user_id, list(updates.keys()))
+            self.profile_store.apply_decay(
+                user_id,
+                max_idle_turns=self.decay_max_idle_turns,
+                min_reinforcements=self.decay_min_reinforcements,
+            )
 
         self.compact_memory.append(thread_id, "user", message)
         turn_prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)
