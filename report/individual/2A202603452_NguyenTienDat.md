@@ -4,8 +4,7 @@
 
 - **Họ và tên:** Nguyễn Tiến Đạt
 - **MSSV:** 2A202603452
-- **Link repo:** https://github.com/dat73qb/K5-L3A-Track3-Day18-NguyenTienDat-2A202603452-MemorySystems4Agent
-- **Commit gốc:** `fab9df1` (cập nhật mã commit cuối cùng sau khi `git commit` bài làm)
+- **Link repo và commit code đã chạy:** https://github.com/dat73qb/K5-L3A-Track3-Day18-NguyenTienDat-2A202603452-MemorySystems4Agent/commit/14e27481b4d3d3985d240a61846a239e6c35e669
 - **Môi trường:** Windows, Python 3.15.0rc3 (`.venv`)
 - **Lệnh cài đặt và chạy kiểm chứng:**
   ```powershell
